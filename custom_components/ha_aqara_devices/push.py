@@ -35,6 +35,12 @@ from .bridge_specs import (
     spec_state_key,
 )
 from .const import FP2_MODEL, FP300_MODEL
+from .g400 import (
+    G400PressFilter,
+    G400PressHub,
+    VERDICT_PRESS,
+    build_g400_trait_subscriptions,
+)
 
 _LOGGER = logging.getLogger(__name__)
 _EVENT_DEDUP_CACHE_SIZE = 256
@@ -45,6 +51,15 @@ class AqaraBridgeNotReady(RuntimeError):
 
 
 class AqaraBridgePushManager:
+    # Defaults for what the G400 added, for managers built without __init__.
+    # They are replaced, never changed in place.
+    _g400_doorbells: dict[str, dict[str, Any]] = {}
+    _g400_press_hub: G400PressHub | None = None
+    _g400_press_filter: G400PressFilter | None = None
+    _trait_subscriptions: list[dict[str, Any]] = []
+    _traits_subscribed = False
+    _bridge_supports_traits = False
+
     def __init__(
         self,
         hass,
@@ -77,6 +92,8 @@ class AqaraBridgePushManager:
         child_resource_specs: dict[str, dict[str, dict[str, Any]]],
         child_polling_dids: set[str],
         subscriptions: list[dict[str, Any]],
+        g400_doorbells: list[dict[str, Any]] | None = None,
+        g400_press_hub: G400PressHub | None = None,
     ) -> None:
         self._hass = hass
         self._session = session
@@ -130,6 +147,12 @@ class AqaraBridgePushManager:
         self._sse_connected: bool | None = None
         self._event_id = 0
         self._seen_event_ids: dict[tuple[str, str], dict[int, None]] = {}
+        self._g400_doorbells = {device["did"]: device for device in (g400_doorbells or [])}
+        self._g400_press_hub = g400_press_hub
+        self._g400_press_filter = G400PressFilter()
+        self._trait_subscriptions = build_g400_trait_subscriptions(g400_doorbells or [])
+        self._traits_subscribed = False
+        self._bridge_supports_traits = False
 
     @staticmethod
     def _normalize_subscriptions(subscriptions: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -203,7 +226,7 @@ class AqaraBridgePushManager:
         if self._started:
             return
 
-        if not self._subscriptions:
+        if not self._subscriptions and not self._trait_subscriptions:
             _LOGGER.info("No active Aqara bridge subscriptions for enabled entities; skipping SSE startup")
             self._started = True
             return
@@ -212,6 +235,7 @@ class AqaraBridgePushManager:
         await self._api.ensure_valid_access_token()
         await self._check_health()
         await self._subscribe_all_resources()
+        await self._subscribe_all_traits()
 
         self._stop_event.clear()
         self._connected_event.clear()
@@ -239,6 +263,16 @@ class AqaraBridgePushManager:
             finally:
                 self._subscribed = False
 
+        if self._traits_subscribed:
+            try:
+                await self._unsubscribe_all_traits()
+            except AqaraAuthError as err:
+                _LOGGER.warning("Aqara trait unsubscribe skipped because authentication failed: %s", err)
+            except Exception as err:
+                _LOGGER.warning("Aqara trait unsubscribe failed during shutdown: %s", err)
+            finally:
+                self._traits_subscribed = False
+
         task = self._listen_task
         self._listen_task = None
         self._started = False
@@ -265,6 +299,8 @@ class AqaraBridgePushManager:
                     f"(status={payload.get('status')}, rocketmqStarted={payload.get('rocketmqStarted')}, "
                     f"lastError={payload.get('lastError')})"
                 )
+            capabilities = payload.get("capabilities") or []
+            self._bridge_supports_traits = isinstance(capabilities, list) and "spec_report" in capabilities
             _LOGGER.info(
                 "Aqara bridge health OK: status=%s rocketmq_started=%s nameserver=%s last_error=%s",
                 payload.get("status"),
@@ -306,6 +342,66 @@ class AqaraBridgePushManager:
             "Unsubscribed Aqara bridge resources for %s device(s), %s resource(s)",
             len(self._subscriptions),
             self._subscription_resource_count(),
+        )
+
+    def _trait_subscription_count(self) -> int:
+        return sum(len(subscription["codePaths"]) for subscription in self._trait_subscriptions)
+
+    async def _subscribe_all_traits(self) -> None:
+        """Ask Aqara to push the G400's button trait. A refusal is logged, not fatal."""
+        if not self._trait_subscriptions:
+            return
+
+        if not self._bridge_supports_traits:
+            _LOGGER.warning(
+                "Aqara bridge does not advertise spec_report support; G400 presses need the "
+                "bridge's 1.2.0 beta or newer and cannot arrive through this one"
+            )
+
+        try:
+            response = await self._api.subscribe_traits(self._trait_subscriptions)
+        except AqaraAuthError:
+            raise
+        except Exception as err:
+            _LOGGER.error("Aqara G400 trait subscription failed: %s", err)
+            return
+
+        if not isinstance(response, dict) or str(response.get("code")) != "0":
+            details = response if isinstance(response, dict) else {}
+            _LOGGER.error(
+                "Aqara refused the G400 trait subscription: code=%s message=%s details=%s",
+                details.get("code"),
+                details.get("message"),
+                details.get("msgDetails"),
+            )
+            return
+
+        self._traits_subscribed = True
+        _LOGGER.info(
+            "Subscribed Aqara traits for %s G400 doorbell(s), %s trait(s): %s request_id=%s",
+            len(self._trait_subscriptions),
+            self._trait_subscription_count(),
+            sorted({path for subscription in self._trait_subscriptions for path in subscription["codePaths"]}),
+            response.get("requestId"),
+        )
+
+    async def _unsubscribe_all_traits(self) -> None:
+        if not self._trait_subscriptions:
+            return
+
+        unsubscribe_payload = [
+            {
+                "deviceId": subscription["deviceId"],
+                "codePaths": subscription["codePaths"],
+            }
+            for subscription in self._trait_subscriptions
+        ]
+        response = await self._api.unsubscribe_traits(unsubscribe_payload)
+        if not isinstance(response, dict) or str(response.get("code")) != "0":
+            raise RuntimeError(f"Failed to unsubscribe Aqara traits: {response}")
+        _LOGGER.info(
+            "Unsubscribed Aqara traits for %s G400 doorbell(s)",
+            len(self._trait_subscriptions),
         )
 
     async def _listen_loop(self) -> None:
@@ -437,6 +533,31 @@ class AqaraBridgePushManager:
             return False
         return bool(spec and (spec.get("value_type") == "event" or spec.get("event_occurrence")))
 
+    def _handle_g400_message(self, payload_type: str, did: str, payload: dict[str, Any]) -> None:
+        """Turn a G400 button report into a press, unless it is a replay."""
+        press_filter = self._g400_press_filter
+        if press_filter is None:
+            press_filter = self._g400_press_filter = G400PressFilter()
+        verdict, details = press_filter.check(payload_type, payload)
+        _LOGGER.info(
+            "Aqara G400 bridge event: did=%s payloadType=%s type=%s path=%s value=%r verdict=%s age=%s",
+            did,
+            payload_type,
+            payload.get("type"),
+            details.get("path"),
+            payload.get("value"),
+            verdict,
+            details.get("age"),
+        )
+        if verdict != VERDICT_PRESS:
+            return
+
+        hub = self._g400_press_hub
+        press = {"press_type": details.get("press", "unknown"), "time": details.get("time")}
+        listeners = 0 if hub is None else hub.fire(did, press)
+        if not listeners:
+            _LOGGER.warning("Aqara G400 press from %s had no listener; is its Doorbell entity enabled?", did)
+
     def _handle_message(
         self,
         payload_type: str,
@@ -445,6 +566,9 @@ class AqaraBridgePushManager:
     ) -> None:
         did = str(payload.get("subjectId") or "")
         if not did:
+            return
+        if did in self._g400_doorbells:
+            self._handle_g400_message(payload_type, did, payload)
             return
         if int(payload.get("statusCode", 0) or 0) != 0:
             return

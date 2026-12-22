@@ -203,9 +203,32 @@ class _Api:
         return self.unsubscribe_response
 
 
+class _Loop:
+    """Stands in for the event loop's timers, so a test decides when they fire."""
+
+    def __init__(self):
+        self.timers = []
+
+    def call_later(self, delay, callback):
+        timer = SimpleNamespace(delay=delay, callback=callback, cancelled=False)
+        timer.cancel = lambda: setattr(timer, "cancelled", True)
+        self.timers.append(timer)
+        return timer
+
+    def pending(self):
+        return [timer for timer in self.timers if not timer.cancelled]
+
+    def fire(self):
+        timers, self.timers = self.timers, []
+        for timer in timers:
+            if not timer.cancelled:
+                timer.callback()
+
+
 class _Hass:
     def __init__(self):
         self.background = []
+        self.loop = _Loop()
 
     def async_create_background_task(self, coro, name):
         coro.close()
@@ -796,7 +819,7 @@ class G400PushStreamTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(manager._traits_subscribed)
         self.assertTrue(manager._bridge_supports_traits)
-        self.assertEqual(manager._hass.background, ["Aqara bridge SSE listener"])
+        self.assertEqual(manager._hass.background, ["Aqara bridge SSE listener", "Aqara G400 press path monitor"])
         self.assertTrue(any("Subscribed Aqara traits for 1 G400 doorbell(s), 1 trait(s)" in line for line in logs.output))
         self.assertFalse(any("does not advertise" in line for line in logs.output))
 
@@ -835,7 +858,7 @@ class G400PushStreamTests(unittest.IsolatedAsyncioTestCase):
                     await manager.async_start()
                 self.assertFalse(manager._traits_subscribed)
                 self.assertTrue(manager._started)
-                self.assertEqual(manager._hass.background, ["Aqara bridge SSE listener"])
+                self.assertEqual(manager._hass.background, ["Aqara bridge SSE listener", "Aqara G400 press path monitor"])
                 self.assertIn("Aqara refused the G400 trait subscription", logs.output[0])
 
     async def test_refusal_log_carries_aqaras_code_and_message(self):
@@ -969,6 +992,173 @@ class G400EventEntityTests(unittest.IsolatedAsyncioTestCase):
             manager._apply_events("batch", [_event(value=0, age=1.2, msg_id="press")])
             manager._apply_events("batch", [_event(value=0, age=1.2, msg_id="press")])
         self.assertEqual(entity._triggered_events, [("ring", {"press_type": "single", "time": int((NOW - 1.2) * 1000)})])
+
+
+class G400PressPathStatusTests(unittest.IsolatedAsyncioTestCase):
+    """The doorbell is unavailable while presses cannot arrive."""
+
+    def test_hub_starts_not_ready(self):
+        hub = g400.G400PressHub()
+        self.assertFalse(hub.ready)
+        self.assertEqual(hub.problem, "starting")
+
+    def test_hub_tells_listeners_only_when_ready_changes(self):
+        hub = g400.G400PressHub()
+        calls = []
+        hub.add_status_listener(lambda: calls.append(hub.ready))
+        self.assertFalse(hub.set_status(False, "bridge_stream_down"))
+        self.assertEqual(hub.problem, "bridge_stream_down")
+        self.assertEqual(calls, [])
+        self.assertTrue(hub.set_status(True))
+        self.assertIsNone(hub.problem)
+        self.assertFalse(hub.set_status(True))
+        self.assertTrue(hub.set_status(False))
+        self.assertEqual(hub.problem, "unknown")
+        self.assertEqual(calls, [True, False])
+
+    def test_removed_or_failing_status_listener_does_not_stop_the_next(self):
+        hub = g400.G400PressHub()
+        calls = []
+
+        def broken():
+            raise RuntimeError("boom")
+
+        remove = hub.add_status_listener(lambda: calls.append("removed"))
+        hub.add_status_listener(broken)
+        hub.add_status_listener(lambda: calls.append("kept"))
+        remove()
+        with self.assertLogs(LOGGER_NAME, logging.ERROR):
+            hub.set_status(True)
+        self.assertEqual(calls, ["kept"])
+
+    async def test_entity_is_available_only_while_presses_can_arrive(self):
+        hub = g400.G400PressHub()
+        entity = event_module.AqaraG400DoorbellEvent(hub, DID, "Front Door", MODEL)
+        await entity.async_added_to_hass()
+        self.assertFalse(entity.available)
+        hub.set_status(True)
+        self.assertTrue(entity.available)
+        self.assertEqual(entity._write_count, 1)
+        hub.set_status(False, "bridge_not_ready")
+        self.assertFalse(entity.available)
+        self.assertEqual(entity._write_count, 2)
+        self.assertEqual(getattr(entity, "_triggered_events", []), [])
+
+    async def test_ready_only_once_the_stream_connects(self):
+        manager, hub = _manager()
+        await manager.async_start()
+        self.assertFalse(hub.ready)
+        self.assertEqual(hub.problem, "bridge_stream_down")
+        with self.assertLogs(LOGGER_NAME, logging.INFO) as logs:
+            manager._set_sse_connected(True)
+        self.assertTrue(hub.ready)
+        self.assertIsNone(hub.problem)
+        self.assertIn("presses can arrive", "\n".join(logs.output))
+
+    async def test_short_stream_drop_is_not_reported(self):
+        manager, hub = _manager()
+        await manager.async_start()
+        manager._set_sse_connected(True)
+        manager._set_sse_connected(False)
+        self.assertTrue(hub.ready)
+        [timer] = manager._hass.loop.pending()
+        self.assertEqual(timer.delay, g400.G400_STATUS_GRACE_SECONDS)
+        manager._set_sse_connected(True)
+        self.assertEqual(manager._hass.loop.pending(), [])
+        manager._hass.loop.fire()
+        self.assertTrue(hub.ready)
+
+    async def test_long_stream_drop_makes_the_doorbell_unavailable(self):
+        manager, hub = _manager()
+        await manager.async_start()
+        manager._set_sse_connected(True)
+        manager._set_sse_connected(False)
+        with self.assertLogs(LOGGER_NAME, logging.WARNING) as logs:
+            manager._hass.loop.fire()
+        self.assertFalse(hub.ready)
+        self.assertEqual(hub.problem, "bridge_stream_down")
+        self.assertIn("cannot arrive: bridge_stream_down", "\n".join(logs.output))
+        manager._set_sse_connected(True)
+        self.assertTrue(hub.ready)
+
+    async def test_refused_subscription_keeps_it_unavailable_until_a_retry_works(self):
+        api = _Api(subscribe_response={"code": 304, "message": "Device permission denied"})
+        manager, hub = _manager(api=api)
+        with self.assertLogs(LOGGER_NAME, logging.ERROR):
+            await manager.async_start()
+        manager._set_sse_connected(True)
+        self.assertFalse(hub.ready)
+        self.assertEqual(hub.problem, "not_subscribed")
+        api.subscribe_response = {"code": 0, "requestId": "req-2"}
+        await manager._refresh_g400_health()
+        self.assertTrue(hub.ready)
+        self.assertEqual([call[0] for call in api.calls].count("subscribe_traits"), 2)
+
+    async def test_unhealthy_bridge_makes_it_unavailable_after_the_grace(self):
+        session = _Session(HEALTH_BETA)
+        manager, hub = _manager(session=session)
+        await manager.async_start()
+        manager._set_sse_connected(True)
+        session.health = {"status": "UP", "rocketmqStarted": False, "lastError": "no route"}
+        with self.assertLogs(LOGGER_NAME, logging.WARNING):
+            await manager._refresh_g400_health()
+        self.assertTrue(hub.ready)
+        with self.assertLogs(LOGGER_NAME, logging.WARNING):
+            manager._hass.loop.fire()
+        self.assertFalse(hub.ready)
+        self.assertEqual(hub.problem, "bridge_not_ready")
+        session.health = HEALTH_BETA
+        await manager._refresh_g400_health()
+        self.assertTrue(hub.ready)
+        self.assertEqual([call[0] for call in manager._api.calls].count("subscribe_traits"), 1)
+
+    async def test_routine_health_checks_are_quiet(self):
+        manager, hub = _manager()
+        await manager.async_start()
+        manager._set_sse_connected(True)
+        with self.assertNoLogs(LOGGER_NAME, logging.INFO):
+            await manager._refresh_g400_health()
+        self.assertTrue(hub.ready)
+
+    async def test_stop_makes_it_unavailable_and_drops_the_timer(self):
+        manager, hub = _manager()
+        await manager.async_start()
+        manager._set_sse_connected(True)
+        manager._set_sse_connected(False)
+        manager._listen_task = None
+        await manager.async_stop()
+        self.assertFalse(hub.ready)
+        self.assertEqual(hub.problem, "stopped")
+        self.assertEqual(manager._hass.loop.pending(), [])
+
+    async def test_a_press_that_arrives_proves_presses_can_arrive(self):
+        session = _Session(HEALTH_BETA)
+        manager, hub = _manager(session=session)
+        presses = _listen(hub)
+        await manager.async_start()
+        manager._set_sse_connected(True)
+        session.health = {"status": "DOWN", "rocketmqStarted": False}
+        with self.assertLogs(LOGGER_NAME, logging.WARNING):
+            await manager._refresh_g400_health()
+            manager._hass.loop.fire()
+        self.assertFalse(hub.ready)
+        order = []
+        hub.add_status_listener(lambda: order.append(("status", hub.ready)))
+        hub.add_listener(DID, lambda press: order.append(("press", hub.ready)))
+        manager._apply_events("batch", [_event(0, msg_id="proof")])
+        self.assertTrue(hub.ready)
+        self.assertEqual(len(presses), 1)
+        self.assertEqual(order, [("status", True), ("press", True)])
+
+    async def test_manager_without_a_g400_leaves_the_hub_alone(self):
+        manager, hub = _manager(doorbells=[])
+        await manager.async_start()
+        manager._set_sse_connected(True)
+        manager._set_sse_connected(False)
+        self.assertEqual(hub.problem, "starting")
+        self.assertEqual(manager._hass.loop.pending(), [])
+        self.assertNotIn("Aqara G400 press path monitor", manager._hass.background)
+
 
 
 if __name__ == "__main__":

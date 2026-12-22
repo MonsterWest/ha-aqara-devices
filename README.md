@@ -182,6 +182,7 @@ The G400 gets one entity: a `Doorbell` event entity that fires `ring` when the b
 - If Aqara delivers the press in a message the bridge cannot parse, a bridge that relays such messages whole (capability `raw_message`) is needed; the integration then reads the press out of the relayed message and logs the message, with the account id hidden.
 - A press only rings when it is new: the bridge's replay of the last press on connect, reports older than two minutes and repeats of the same message are ignored.
 - Every report the bridge relays for a G400 is logged at `info` level with what was done with it. To see those lines, set the log level of `custom_components.ha_aqara_devices` to `info`.
+- The `Doorbell` entity is unavailable while presses cannot arrive: the bridge is not healthy, its event stream has been down for a minute, or Aqara has not accepted the button subscription (retried every two minutes). A press that does arrive makes it available again at once.
 - No camera, sensor or setting entities are created for the G400.
 
 ## Need Help?

@@ -43,6 +43,8 @@ from .g400 import (
     build_g400_trait_subscriptions,
     describe_raw_message,
     g400_reports_from_raw_message,
+    G400_HEALTH_INTERVAL_SECONDS,
+    G400_STATUS_GRACE_SECONDS,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -156,6 +158,9 @@ class AqaraBridgePushManager:
         self._trait_subscriptions = build_g400_trait_subscriptions(g400_doorbells or [])
         self._traits_subscribed = False
         self._bridge_supports_traits = False
+        self._g400_bridge_ok = False
+        self._g400_grace_handle: Any = None
+        self._g400_monitor_task: asyncio.Task[None] | None = None
 
     @staticmethod
     def _normalize_subscriptions(subscriptions: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -224,6 +229,79 @@ class AqaraBridgePushManager:
             "disabled" if connected else "enabled",
             len(self._child_polling_dids),
         )
+        self._update_g400_status()
+
+    def _g400_problem(self) -> str | None:
+        """Why G400 presses cannot arrive right now, or None when they can."""
+        if not self._g400_bridge_ok:
+            return "bridge_not_ready"
+        if self._sse_connected is not True:
+            return "bridge_stream_down"
+        if not self._traits_subscribed:
+            return "not_subscribed"
+        return None
+
+    def _cancel_g400_grace(self) -> None:
+        handle, self._g400_grace_handle = self._g400_grace_handle, None
+        if handle is not None:
+            handle.cancel()
+
+    def _update_g400_status(self) -> None:
+        """Tell the doorbell entities whether presses can arrive.
+
+        Good news is passed on at once. Bad news waits out a short grace period,
+        so a stream that reconnects by itself never shows as a disconnect.
+        """
+        hub = self._g400_press_hub
+        if hub is None or not self._g400_doorbells:
+            return
+        problem = self._g400_problem()
+        if problem is None:
+            self._cancel_g400_grace()
+            if hub.set_status(True):
+                _LOGGER.info("Aqara G400 presses can arrive")
+            return
+        if not hub.ready:
+            hub.set_status(False, problem)
+            return
+        if self._g400_grace_handle is None:
+            self._g400_grace_handle = self._hass.loop.call_later(
+                G400_STATUS_GRACE_SECONDS, self._g400_grace_over
+            )
+
+    def _g400_grace_over(self) -> None:
+        self._g400_grace_handle = None
+        hub = self._g400_press_hub
+        problem = self._g400_problem()
+        if hub is None or problem is None:
+            return
+        if hub.set_status(False, problem):
+            _LOGGER.warning("Aqara G400 presses cannot arrive: %s", problem)
+
+    async def _refresh_g400_health(self) -> None:
+        """Read the bridge's health again, and retry a subscription Aqara has not accepted."""
+        try:
+            await self._check_health(quiet=True)
+            self._g400_bridge_ok = True
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001 - any failure means presses may not arrive
+            if self._g400_bridge_ok:
+                _LOGGER.warning("Aqara bridge health check failed: %s", err)
+            self._g400_bridge_ok = False
+        if self._g400_bridge_ok and not self._traits_subscribed:
+            try:
+                await self._subscribe_all_traits()
+            except AqaraAuthError as err:
+                _LOGGER.warning("Aqara G400 trait subscription needs a new sign-in: %s", err)
+        self._update_g400_status()
+
+    async def _g400_monitor_loop(self) -> None:
+        while not self._stop_event.is_set():
+            await asyncio.sleep(G400_HEALTH_INTERVAL_SECONDS)
+            if self._stop_event.is_set():
+                break
+            await self._refresh_g400_health()
 
     async def async_start(self) -> None:
         if self._started:
@@ -237,15 +315,22 @@ class AqaraBridgePushManager:
         self._set_sse_connected(False)
         await self._api.ensure_valid_access_token()
         await self._check_health()
+        self._g400_bridge_ok = True
         await self._subscribe_all_resources()
         await self._subscribe_all_traits()
 
         self._stop_event.clear()
         self._connected_event.clear()
+        self._update_g400_status()
         if self._listen_task is None or self._listen_task.done():
             self._listen_task = self._hass.async_create_background_task(
                 self._listen_loop(),
                 "Aqara bridge SSE listener",
+            )
+        if self._g400_doorbells and (self._g400_monitor_task is None or self._g400_monitor_task.done()):
+            self._g400_monitor_task = self._hass.async_create_background_task(
+                self._g400_monitor_loop(),
+                "Aqara G400 press path monitor",
             )
         _LOGGER.info(
             "Aqara bridge SSE listener started; polling fallback remains active until connected"
@@ -255,6 +340,12 @@ class AqaraBridgePushManager:
     async def async_stop(self) -> None:
         self._stop_event.set()
         self._connected_event.clear()
+        self._cancel_g400_grace()
+        monitor, self._g400_monitor_task = self._g400_monitor_task, None
+        if monitor is not None:
+            monitor.cancel()
+        if self._g400_press_hub is not None and self._g400_doorbells:
+            self._g400_press_hub.set_status(False, "stopped")
 
         if self._subscribed:
             try:
@@ -284,7 +375,7 @@ class AqaraBridgePushManager:
             with suppress(asyncio.CancelledError):
                 await task
 
-    async def _check_health(self) -> None:
+    async def _check_health(self, quiet: bool = False) -> None:
         url = f"{self._bridge_url}/health"
         timeout = ClientTimeout(total=10)
         async with self._session.get(url, timeout=timeout) as response:
@@ -304,7 +395,8 @@ class AqaraBridgePushManager:
                 )
             capabilities = payload.get("capabilities") or []
             self._bridge_supports_traits = isinstance(capabilities, list) and "spec_report" in capabilities
-            _LOGGER.info(
+            _LOGGER.log(
+                logging.DEBUG if quiet else logging.INFO,
                 "Aqara bridge health OK: status=%s rocketmq_started=%s nameserver=%s last_error=%s",
                 payload.get("status"),
                 rocketmq_started,
@@ -577,6 +669,10 @@ class AqaraBridgePushManager:
 
         hub = self._g400_press_hub
         press = {"press_type": details.get("press", "unknown"), "time": details.get("time")}
+        if hub is not None and not hub.ready:
+            # A press that got here proves presses can arrive, whatever the last check said.
+            self._cancel_g400_grace()
+            hub.set_status(True)
         listeners = 0 if hub is None else hub.fire(did, press)
         if not listeners:
             _LOGGER.warning("Aqara G400 press from %s had no listener; is its Doorbell entity enabled?", did)

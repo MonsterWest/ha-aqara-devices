@@ -211,11 +211,59 @@ def describe_raw_message(message: Any) -> str:
     return text
 
 
+# How long the press path may be down before the doorbell shows as unavailable,
+# and how often the bridge's health page is read while it runs.
+G400_STATUS_GRACE_SECONDS = 60
+G400_HEALTH_INTERVAL_SECONDS = 120
+
+
 class G400PressHub:
-    """Hands presses from the push manager to the doorbell event entities."""
+    """Hands presses from the push manager to the doorbell event entities.
+
+    It also carries whether presses can arrive at all: the bridge is healthy,
+    its event stream is connected and Aqara accepted the button subscription.
+    The entities are unavailable while they cannot.
+    """
 
     def __init__(self) -> None:
         self._listeners: dict[str, list[Callable[[dict[str, Any]], None]]] = {}
+        self._status_listeners: list[Callable[[], None]] = []
+        self._ready = False
+        self._problem: str | None = "starting"
+
+    @property
+    def ready(self) -> bool:
+        return self._ready
+
+    @property
+    def problem(self) -> str | None:
+        """Why presses cannot arrive, or None while they can."""
+        return self._problem
+
+    def add_status_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
+        self._status_listeners.append(listener)
+
+        def _remove() -> None:
+            if listener in self._status_listeners:
+                self._status_listeners.remove(listener)
+
+        return _remove
+
+    def set_status(self, ready: bool, problem: str | None = None) -> bool:
+        """Record whether presses can arrive. Returns True when ready changed."""
+        problem = None if ready else (problem or "unknown")
+        if ready == self._ready and problem == self._problem:
+            return False
+        changed = ready != self._ready
+        self._ready = ready
+        self._problem = problem
+        if changed:
+            for listener in list(self._status_listeners):
+                try:
+                    listener()
+                except Exception:  # noqa: BLE001 - one entity must not stop the others
+                    _LOGGER.exception("Aqara G400 status listener failed")
+        return changed
 
     def add_listener(self, did: str, listener: Callable[[dict[str, Any]], None]) -> Callable[[], None]:
         listeners = self._listeners.setdefault(did, [])

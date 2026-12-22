@@ -38,8 +38,11 @@ from .const import FP2_MODEL, FP300_MODEL
 from .g400 import (
     G400PressFilter,
     G400PressHub,
+    RAW_MESSAGE_TYPE,
     VERDICT_PRESS,
     build_g400_trait_subscriptions,
+    describe_raw_message,
+    g400_reports_from_raw_message,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -533,6 +536,26 @@ class AqaraBridgePushManager:
             return False
         return bool(spec and (spec.get("value_type") == "event" or spec.get("event_occurrence")))
 
+    def _handle_raw_message(self, payload_type: str, payload: dict[str, Any]) -> None:
+        """A message the bridge relayed whole because it could not parse it.
+
+        Only the G400 reads these so far: its button reports do not arrive as a
+        message type the bridge knows.
+        """
+        if not self._g400_doorbells:
+            return
+        message = payload.get("value")
+        reports = g400_reports_from_raw_message(message, set(self._g400_doorbells))
+        _LOGGER.info(
+            "Aqara raw message from bridge: payloadType=%s label=%s g400_reports=%s message=%s",
+            payload_type,
+            payload.get("resourceId"),
+            len(reports),
+            describe_raw_message(message),
+        )
+        for report in reports:
+            self._handle_g400_message(payload_type, report["subjectId"], report)
+
     def _handle_g400_message(self, payload_type: str, did: str, payload: dict[str, Any]) -> None:
         """Turn a G400 button report into a press, unless it is a replay."""
         press_filter = self._g400_press_filter
@@ -564,6 +587,9 @@ class AqaraBridgePushManager:
         payload: dict[str, Any],
         pending_updates: dict[tuple[str, ...], tuple[DataUpdateCoordinator, dict[str, Any]]],
     ) -> None:
+        if str(payload.get("type") or "") == RAW_MESSAGE_TYPE:
+            self._handle_raw_message(payload_type, payload)
+            return
         did = str(payload.get("subjectId") or "")
         if not did:
             return

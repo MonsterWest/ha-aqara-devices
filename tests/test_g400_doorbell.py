@@ -561,6 +561,203 @@ class G400PushMessageTests(unittest.TestCase):
         self.assertEqual(manager._trait_subscriptions, [])
 
 
+def _raw_event(message, *, did="unknown", label="some_event", msg_id="raw-1"):
+    """A bridge event of type raw_message, as the bridge builds it around a message it cannot parse."""
+    return {
+        "type": "raw_message",
+        "subjectId": did,
+        "resourceId": f"raw_message.{label}",
+        "value": message,
+        "time": int((NOW - 1) * 1000),
+        "statusCode": 0,
+        "triggerSource": None,
+        "attach": None,
+        "msgId": msg_id,
+        "openId": "open-1",
+    }
+
+
+def _press_message(value=0, *, age=0.8, msg_id="raw-1", did=DID, **item):
+    data_item = {
+        "deviceId": did,
+        "endpointId": 9,
+        "functionCode": "Doorbell",
+        "traitCode": "ButtonEvent",
+        "value": value,
+        "time": int((NOW - age) * 1000),
+        "statusCode": 0,
+    }
+    data_item.update(item)
+    return {"openId": "open-1", "time": str(int(NOW * 1000)), "eventType": "some_event", "msgId": msg_id, "data": [data_item]}
+
+
+class G400RawMessageTests(unittest.TestCase):
+    def reports(self, message, dids=frozenset({DID})):
+        return g400.g400_reports_from_raw_message(message, set(dids))
+
+    def test_trait_shaped_item_becomes_a_report(self):
+        self.assertEqual(
+            self.reports(_press_message(1, age=2)),
+            [
+                {
+                    "type": "raw_message",
+                    "subjectId": DID,
+                    "resourceId": "9.Doorbell.ButtonEvent",
+                    "value": 1,
+                    "time": int((NOW - 2) * 1000),
+                    "statusCode": 0,
+                    "msgId": "raw-1",
+                }
+            ],
+        )
+
+    def test_every_spelling_of_the_path_is_read(self):
+        base = {"deviceId": DID, "value": 0}
+        cases = {
+            "endpoint as text": ({**base, "endpointId": "9", "functionCode": "Doorbell", "traitCode": "ButtonEvent"}, "9.Doorbell.ButtonEvent"),
+            "endpoint zero": ({**base, "endpointId": 0, "functionCode": "BasicInformation", "traitCode": "Reachable"}, "0.BasicInformation.Reachable"),
+            "codePath": ({**base, "codePath": "9.Doorbell.ButtonEvent"}, "9.Doorbell.ButtonEvent"),
+            "resourceId": ({**base, "resourceId": "13.12.85"}, "13.12.85"),
+        }
+        for name, (item, path) in cases.items():
+            with self.subTest(spelling=name):
+                reports = self.reports({"eventType": "x", "msgId": "m", "data": [item]})
+                self.assertEqual([report["resourceId"] for report in reports], [path])
+
+    def test_every_place_the_device_id_can_sit_is_read(self):
+        trait = {"endpointId": 9, "functionCode": "Doorbell", "traitCode": "ButtonEvent", "value": 0}
+        messages = {
+            "item deviceId": {"data": [{**trait, "deviceId": DID}]},
+            "item did": {"data": [{**trait, "did": DID}]},
+            "item subjectId": {"data": [{**trait, "subjectId": DID}]},
+            "message deviceId": {"deviceId": DID, "data": [trait]},
+            "message did, data as one object": {"did": DID, "data": trait},
+            "no data, everything at the top": {**trait, "deviceId": DID},
+        }
+        for name, message in messages.items():
+            with self.subTest(place=name):
+                self.assertEqual([report["subjectId"] for report in self.reports(message)], [DID])
+
+    def test_item_time_wins_and_message_time_is_the_fallback(self):
+        with_item_time = _press_message(age=3)
+        self.assertEqual(self.reports(with_item_time)[0]["time"], int((NOW - 3) * 1000))
+        for missing in (None, ""):
+            without = _press_message(time=missing)
+            self.assertEqual(self.reports(without)[0]["time"], str(int(NOW * 1000)))
+
+    def test_other_devices_and_shapeless_messages_give_nothing(self):
+        for message in (
+            _press_message(did="lumi1.someone_else"),
+            {"eventType": "gateway_online", "data": {"did": DID, "time": "1"}},
+            {"eventType": "x", "data": [{"deviceId": DID, "endpointId": True, "functionCode": "Doorbell", "traitCode": "ButtonEvent"}]},
+            {"eventType": "x", "data": ["text", 7, None]},
+            {"eventType": "x", "data": "text"},
+            {},
+            None,
+            "text",
+            [1, 2],
+        ):
+            with self.subTest(message=message):
+                self.assertEqual(self.reports(message), [])
+
+    def test_several_items_give_several_reports(self):
+        message = _press_message()
+        message["data"].append({"deviceId": DID, "endpointId": 9, "functionCode": "Doorbell", "traitCode": "Volume", "value": 3})
+        message["data"].append({"deviceId": "lumi1.other", "endpointId": 9, "functionCode": "Doorbell", "traitCode": "ButtonEvent", "value": 0})
+        self.assertEqual(
+            [report["resourceId"] for report in self.reports(message)],
+            ["9.Doorbell.ButtonEvent", "9.Doorbell.Volume"],
+        )
+
+    def test_log_text_hides_the_account_id_and_is_capped(self):
+        text = g400.describe_raw_message(_press_message())
+        self.assertIn("'openId': '<hidden>'", text)
+        self.assertNotIn("open-1", text)
+        self.assertIn("'traitCode': 'ButtonEvent'", text)
+        long_text = g400.describe_raw_message({"data": "x" * 5000})
+        self.assertLess(len(long_text), g400.RAW_MESSAGE_LOG_LIMIT + 60)
+        self.assertIn("more characters", long_text)
+        self.assertEqual(g400.describe_raw_message(None), "None")
+
+
+class G400RawMessagePushTests(unittest.IsolatedAsyncioTestCase):
+    def test_press_inside_a_raw_message_rings(self):
+        manager, hub = _manager()
+        presses = _listen(hub)
+        with self.assertLogs(LOGGER_NAME, logging.INFO) as logs:
+            manager._apply_events("batch", [_raw_event(_press_message(1, age=0.6))])
+        self.assertEqual(presses, [{"press_type": "double", "time": int((NOW - 0.6) * 1000)}])
+        self.assertIn("Aqara raw message from bridge: payloadType=batch label=raw_message.some_event g400_reports=1", logs.output[0])
+        self.assertIn("'traitCode': 'ButtonEvent'", logs.output[0])
+        self.assertNotIn("open-1", logs.output[0])
+        self.assertIn("verdict=press", logs.output[1])
+
+    def test_device_id_on_the_bridge_event_is_not_needed(self):
+        for did in ("unknown", DID, ""):
+            with self.subTest(bridge_subject=did):
+                manager, hub = _manager()
+                presses = _listen(hub)
+                with self.assertLogs(LOGGER_NAME, logging.INFO):
+                    manager._apply_events("batch", [_raw_event(_press_message(), did=did)])
+                self.assertEqual(len(presses), 1)
+
+    def test_replayed_old_failed_and_repeated_raw_presses_do_not_ring(self):
+        manager, hub = _manager()
+        presses = _listen(hub)
+        with self.assertLogs(LOGGER_NAME, logging.INFO) as logs:
+            manager._apply_events("snapshot", [_raw_event(_press_message(msg_id="a"))])
+            manager._apply_events("batch", [_raw_event(_press_message(age=900, msg_id="b"))])
+            manager._apply_events("batch", [_raw_event(_press_message(statusCode=7, msg_id="c"))])
+            manager._apply_events("batch", [_raw_event(_press_message(msg_id="d"))])
+            manager._apply_events("batch", [_raw_event(_press_message(msg_id="d"))])
+        self.assertEqual(len(presses), 1)
+        verdicts = [line.split("verdict=")[1].split(" ")[0] for line in logs.output if "verdict=" in line]
+        self.assertEqual(verdicts, ["snapshot", "stale", "failed", "press", "duplicate"])
+
+    def test_raw_message_that_is_not_a_press_is_logged_whole_and_does_not_ring(self):
+        manager, hub = _manager()
+        presses = _listen(hub)
+        with self.assertLogs(LOGGER_NAME, logging.INFO) as logs:
+            manager._apply_events("batch", [_raw_event({"eventType": "mystery", "openId": "open-1", "data": {"did": DID, "what": [1, 2]}})])
+            manager._apply_events("batch", [_raw_event(_press_message(traitCode="Volume", value=4))])
+        self.assertEqual(presses, [])
+        self.assertIn("g400_reports=0 message={'eventType': 'mystery', 'openId': '<hidden>', 'data': {'did': '%s', 'what': [1, 2]}}" % DID, logs.output[0])
+        self.assertIn("g400_reports=1", logs.output[1])
+        self.assertIn("verdict=other_trait", logs.output[2])
+
+    def test_raw_messages_about_other_devices_do_not_ring(self):
+        manager, hub = _manager()
+        presses = _listen(hub)
+        with self.assertLogs(LOGGER_NAME, logging.INFO):
+            manager._apply_events("batch", [_raw_event(_press_message(did="lumi1.other"), did="lumi1.other")])
+        self.assertEqual(presses, [])
+
+    def test_without_a_g400_raw_messages_are_left_alone(self):
+        manager, hub = _manager(doorbells=[])
+        presses = _listen(hub)
+        with self.assertNoLogs(LOGGER_NAME, logging.INFO):
+            manager._apply_events("batch", [_raw_event(_press_message())])
+            manager._apply_events("batch", [_raw_event("not even a dict")])
+        self.assertEqual(presses, [])
+
+    def test_malformed_raw_values_never_break_the_stream(self):
+        manager, hub = _manager()
+        presses = _listen(hub)
+        with self.assertLogs(LOGGER_NAME, logging.INFO):
+            for value in (None, "text", 5, [1], {"data": None}, {"data": [{"deviceId": DID}]}):
+                manager._apply_events("batch", [_raw_event(value)])
+        self.assertEqual(presses, [])
+
+    async def test_raw_press_reaches_the_doorbell_entity(self):
+        manager, hub = _manager()
+        entity = event_module.AqaraG400DoorbellEvent(hub, DID, "Front Door", MODEL)
+        await entity.async_added_to_hass()
+        with self.assertLogs(LOGGER_NAME, logging.INFO):
+            manager._apply_events("snapshot", [_raw_event(_press_message(msg_id="before", age=40))])
+            manager._apply_events("batch", [_raw_event(_press_message(0, age=1.5, msg_id="press"))])
+        self.assertEqual(entity._triggered_events, [("ring", {"press_type": "single", "time": int((NOW - 1.5) * 1000)})])
+
+
 def _sse(event_name, payload):
     return [f"event: {event_name}\n".encode(), f"data: {json.dumps(payload)}\n".encode(), b"\n"]
 

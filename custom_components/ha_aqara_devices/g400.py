@@ -28,6 +28,9 @@ G400_PRESS_TYPES = {0: "single", 1: "double"}
 G400_EVENT_TYPE_RING = "ring"
 G400_TRAIT_ATTACH = "ha_aqara_devices"
 G400_TRAIT_MESSAGE_TYPE = "spec_report"
+# A message the bridge could not parse and relays whole (bridge capability "raw_message").
+RAW_MESSAGE_TYPE = "raw_message"
+RAW_MESSAGE_LOG_LIMIT = 2000
 
 # A report older than this is a replay (a bridge restart re-reads Aqara's
 # queue), never someone at the door now.
@@ -136,6 +139,76 @@ class G400PressFilter:
         while len(self._seen) > G400_SEEN_PRESS_CACHE_SIZE:
             self._seen.pop(next(iter(self._seen)))
         return VERDICT_PRESS, details
+
+
+def _first_text(*values: Any) -> str:
+    for value in values:
+        if isinstance(value, bool) or value is None:
+            continue
+        text = str(value).strip()
+        if text:
+            return text
+    return ""
+
+
+def _raw_code_path(item: dict[str, Any]) -> str:
+    """Trait or resource path of one item of a raw message, however the item spells it."""
+    endpoint_id = item.get("endpointId")
+    function_code = _first_text(item.get("functionCode"))
+    trait_code = _first_text(item.get("traitCode"))
+    if endpoint_id is not None and not isinstance(endpoint_id, bool) and function_code and trait_code:
+        return f"{_first_text(endpoint_id)}.{function_code}.{trait_code}"
+    return _first_text(item.get("codePath"), item.get("resourceId"))
+
+
+def g400_reports_from_raw_message(message: Any, dids: set[str]) -> list[dict[str, Any]]:
+    """Reports about known G400 doorbells inside a message the bridge relayed whole.
+
+    Each report has the shape of a bridge event (subjectId, resourceId, value, time,
+    statusCode, msgId), so the press filter treats it like any other report.
+    """
+    if not isinstance(message, dict):
+        return []
+    data = message.get("data")
+    if isinstance(data, list):
+        items = [item for item in data if isinstance(item, dict)]
+    elif isinstance(data, dict):
+        items = [data]
+    else:
+        items = [message]
+
+    reports: list[dict[str, Any]] = []
+    for item in items:
+        did = _first_text(
+            item.get("deviceId"), item.get("did"), item.get("subjectId"),
+            message.get("deviceId"), message.get("did"), message.get("subjectId"),
+        )
+        path = _raw_code_path(item)
+        if did not in dids or not path:
+            continue
+        item_time = item.get("time")
+        reports.append(
+            {
+                "type": RAW_MESSAGE_TYPE,
+                "subjectId": did,
+                "resourceId": path,
+                "value": item.get("value"),
+                "time": message.get("time") if item_time in (None, "") else item_time,
+                "statusCode": item.get("statusCode", 0),
+                "msgId": message.get("msgId"),
+            }
+        )
+    return reports
+
+
+def describe_raw_message(message: Any) -> str:
+    """The message as text for the log: the account id hidden, the length capped."""
+    if isinstance(message, dict) and "openId" in message:
+        message = {**message, "openId": "<hidden>"}
+    text = repr(message)
+    if len(text) > RAW_MESSAGE_LOG_LIMIT:
+        text = text[:RAW_MESSAGE_LOG_LIMIT] + f"... ({len(text) - RAW_MESSAGE_LOG_LIMIT} more characters)"
+    return text
 
 
 class G400PressHub:
